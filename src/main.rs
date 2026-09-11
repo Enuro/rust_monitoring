@@ -6,6 +6,7 @@ use crate::ui::ui;
 
 mod app;
 mod render3d;
+mod theme;
 mod ui;
 
 fn main() {
@@ -19,7 +20,7 @@ fn main() {
                 render3d::plushie()
             }
         },
-        None => render3d::plushie(),
+        None => render3d::marathon_ship(),
     };
 
     let mut terminal = ratatui::init();
@@ -30,8 +31,13 @@ fn main() {
 }
 
 fn run_app(terminal: &mut DefaultTerminal, app: &mut App) {
-    let tick = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
     loop {
+        // Во время бут-секвенции рисуем чаще — ради плавного эффекта печати.
+        let tick = if app.booting {
+            std::time::Duration::from_millis(40)
+        } else {
+            sysinfo::MINIMUM_CPU_UPDATE_INTERVAL
+        };
         let frame_start = Instant::now();
         terminal.draw(|f| ui(f, app)).unwrap();
 
@@ -64,6 +70,10 @@ fn handle_key(app: &mut App, code: KeyCode) {
         app.exit = true;
         return;
     }
+    if app.booting {
+        app.booting = false;
+        return;
+    }
     if app.picker_open {
         handle_picker_key(app, code);
         return;
@@ -85,7 +95,7 @@ fn handle_key(app: &mut App, code: KeyCode) {
 }
 
 fn open_picker(app: &mut App) {
-    let mut entries: Vec<ModelEntry> = vec![ModelEntry::Plushie];
+    let mut entries: Vec<ModelEntry> = vec![ModelEntry::Ship, ModelEntry::Plushie];
     for p in render3d::list_model_files() {
         entries.push(ModelEntry::File(p));
     }
@@ -113,6 +123,7 @@ fn handle_picker_key(app: &mut App, code: KeyCode) {
                 && let Some(entry) = app.picker_models.get(idx)
             {
                 match entry {
+                    ModelEntry::Ship => app.mesh = render3d::marathon_ship(),
                     ModelEntry::Plushie => app.mesh = render3d::plushie(),
                     ModelEntry::File(p) => {
                         if let Ok(m) = render3d::load_obj(&p.to_string_lossy()) {

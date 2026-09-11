@@ -2,22 +2,25 @@ use crate::app::{
     App, CurrentScreen, format_bytes, format_bytes_per_sec, format_duration, push_history,
     to_sparkline_data,
 };
-use crate::render3d::project;
+use crate::render3d::{project, Vec3};
+use crate::theme;
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::prelude::Modifier;
 use ratatui::style::{Color, Style};
-use ratatui::symbols::Marker;
 use ratatui::text::{Line as TextLine, Span, Text};
-use ratatui::layout::Rect;
-use ratatui::widgets::canvas::{Canvas, Line};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Sparkline, Table, Wrap,
+    Block, BorderType, Borders, Cell, Clear, Gauge, List, ListItem, Paragraph, Row, Sparkline,
+    Table, Wrap,
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
 
 pub fn ui(frame: &mut Frame, app: &mut App) {
+    if app.booting {
+        ui_boot(frame, app);
+        return;
+    }
     collect_metrics(app);
     match app.current_screen {
         CurrentScreen::CPUScreen => ui_cpu(frame, app),
@@ -95,13 +98,189 @@ fn collect_metrics(app: &mut App) {
 }
 
 fn load_color(percent: f64) -> Color {
-    if percent >= 80.0 {
-        Color::Red
-    } else if percent >= 50.0 {
-        Color::Yellow
-    } else {
-        Color::Green
+    theme::severity_color(percent)
+}
+
+/// Псевдо-загрузка корабельных систем с эффектом печати.
+fn ui_boot(frame: &mut Frame, app: &mut App) {
+    const SCRIPT: [&str; 11] = [
+        "> UESC MARATHON — ONBOARD SYSTEMS  v0.1",
+        "> Initializing core systems ...",
+        "> Leela ..................... ONLINE",
+        "> Reactor core .............. ONLINE",
+        "> Core memory banks ......... ONLINE",
+        "> Sensor array .............. ONLINE",
+        "> Subspace comms ............ ONLINE",
+        "> Data vaults ............... MOUNTED",
+        "> Durandal: \"I awoke, and the world had changed.\"",
+        "",
+        "> Все системы в норме. Нажмите любую клавишу для входа.",
+    ];
+    const CPS: f64 = 48.0; // символов в секунду
+
+    let elapsed = app.boot_start.elapsed().as_secs_f64();
+    let total_chars: f64 = SCRIPT.iter().map(|l| l.chars().count() as f64 + 1.0).sum();
+    if elapsed > total_chars / CPS + 1.4 {
+        app.booting = false;
     }
+
+    let cursor_on = (elapsed * 2.0) as u64 % 2 == 0;
+    let mut budget = (elapsed * CPS) as i64;
+    let mut lines: Vec<TextLine> = Vec::new();
+    for raw in SCRIPT.iter() {
+        if budget <= 0 {
+            break;
+        }
+        let len = raw.chars().count() as i64;
+        if budget > len {
+            lines.push(TextLine::from(Span::styled(
+                (*raw).to_string(),
+                Style::default().fg(theme::AMBER),
+            )));
+            budget -= len + 1;
+        } else {
+            let shown: String = raw.chars().take(budget as usize).collect();
+            let shown = if cursor_on { format!("{shown}█") } else { shown };
+            lines.push(TextLine::from(Span::styled(
+                shown,
+                Style::default().fg(theme::AMBER_BRIGHT),
+            )));
+            budget = 0;
+        }
+    }
+
+    let area = centered_rect(74, (SCRIPT.len() + 2) as u16, frame.area());
+    frame.render_widget(Clear, area);
+    let panel = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .title(" UESC MARATHON · BOOT SEQUENCE ")
+                .style(Style::default().fg(theme::AMBER).bg(theme::VOID)),
+        )
+        .alignment(Alignment::Left);
+    frame.render_widget(panel, area);
+}
+
+/// Готовый «реакторный» гейдж: двойная рамка, цвет по нагрузке, метка с уровнем.
+fn system_gauge(title: &str, percent: f64) -> Gauge<'_> {
+    let c = theme::severity_color(percent);
+    Gauge::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .title(title)
+                .style(Style::default().fg(c)),
+        )
+        .gauge_style(
+            Style::default()
+                .fg(c)
+                .bg(theme::VOID)
+                .add_modifier(Modifier::BOLD),
+        )
+        .ratio((percent / 100.0).clamp(0.0, 1.0))
+        .label(format!("{percent:.1}%  {}", theme::severity_label(percent)))
+}
+
+/// ASCII-рендер каркаса модели: проецируем рёбра в сетку символов и
+/// растеризуем линии (Брезенхэм) с буфером глубины и рампой яркости.
+fn hull_ascii(app: &App, w: u16, h: u16) -> Text<'static> {
+    let w = w as usize;
+    let h = h as usize;
+    if w == 0 || h == 0 {
+        return Text::default();
+    }
+    // Рампа яркости: дальше → ближе.
+    const RAMP: &[u8] = b".:-=+*oOX#@";
+
+    let ay = (app.frame_count as f64) * 0.04;
+    let ax = (app.frame_count as f64) * 0.018;
+    let rotated: Vec<Vec3> = app
+        .mesh
+        .vertices
+        .iter()
+        .map(|v| v.rotate_y(ay).rotate_x(ax))
+        .collect();
+    let proj: Vec<(f64, f64)> = rotated.iter().map(|v| project(*v, 4.0)).collect();
+
+    // Автоподгон масштаба под текущий разворот + диапазон глубины для теней.
+    let mut maxr = 1e-6_f64;
+    let mut zmin = f64::INFINITY;
+    let mut zmax = f64::NEG_INFINITY;
+    for (i, &(px, py)) in proj.iter().enumerate() {
+        maxr = maxr.max(px.abs()).max(py.abs());
+        zmin = zmin.min(rotated[i].z);
+        zmax = zmax.max(rotated[i].z);
+    }
+    let zspan = (zmax - zmin).max(1e-6);
+    let cx = w as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    // Ячейки терминала вдвое выше своей ширины → по X умножаем на 2.
+    let fit = (cx / 2.0).min(cy) * 0.92 / maxr;
+
+    let mut chars = vec![b' '; w * h];
+    let mut depth = vec![f64::INFINITY; w * h];
+
+    for (a, b) in &app.mesh.edges {
+        let (pax, pay) = proj[*a];
+        let (pbx, pby) = proj[*b];
+        let x0 = (cx + pax * fit * 2.0).round() as i32;
+        let y0 = (cy - pay * fit).round() as i32;
+        let x1 = (cx + pbx * fit * 2.0).round() as i32;
+        let y1 = (cy - pby * fit).round() as i32;
+        let za = rotated[*a].z;
+        let zb = rotated[*b].z;
+
+        // Брезенхэм с интерполяцией глубины вдоль ребра.
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let (mut x, mut y) = (x0, y0);
+        let steps = dx.max(-dy).max(1);
+        let mut i = 0;
+        loop {
+            let t = i as f64 / steps as f64;
+            let z = za + (zb - za) * t;
+            if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                let idx = y as usize * w + x as usize;
+                if z < depth[idx] {
+                    depth[idx] = z;
+                    let norm = ((zmax - z) / zspan).clamp(0.0, 1.0); // ближе → 1
+                    let ri =
+                        ((norm * (RAMP.len() - 1) as f64).round() as usize).min(RAMP.len() - 1);
+                    chars[idx] = RAMP[ri];
+                }
+            }
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+            i += 1;
+        }
+    }
+
+    let lines: Vec<TextLine<'static>> = (0..h)
+        .map(|row| {
+            let s: String = chars[row * w..(row + 1) * w]
+                .iter()
+                .map(|&c| c as char)
+                .collect();
+            TextLine::from(Span::styled(s, Style::default().fg(theme::AMBER)))
+        })
+        .collect();
+    Text::from(lines)
 }
 
 fn ui_main(frame: &mut Frame, app: &App) {
@@ -114,24 +293,62 @@ fn ui_main(frame: &mut Frame, app: &App) {
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
         .split(frame.area());
+
+    // Текущие показания.
+    let cpu_inf = app.cpu_history.back().copied().unwrap_or(0.0);
+    let memory_inf = app.ram_history.back().copied().unwrap_or(0.0);
+    let used_disk = app.disk_history.back().copied().unwrap_or(0.0);
+    let gpu_pct = app.gpu_memory_history.back().copied();
+    let rx_bps = app.net_download_history.back().copied().unwrap_or(0.0);
+    let tx_bps = app.net_upload_history.back().copied().unwrap_or(0.0);
+    let worst = cpu_inf
+        .max(memory_inf)
+        .max(used_disk)
+        .max(gpu_pct.unwrap_or(0.0));
+
+    // ===== Шапка =====
+    // Заголовок и ALERT — в РАЗНЫХ фиксированных областях строки, поэтому
+    // мигание ALERT не сдвигает заголовок (он всегда центрирован в середине).
+    let header_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(10),
+            Constraint::Min(0),
+            Constraint::Length(10),
+        ])
+        .split(outer[0]);
+    let title = Paragraph::new(Span::styled(
+        "UESC MARATHON · ONBOARD SYSTEMS",
+        Style::default()
+            .fg(theme::AMBER_BRIGHT)
+            .add_modifier(Modifier::BOLD),
+    ))
+    .alignment(Alignment::Center);
+    frame.render_widget(title, header_chunks[1]);
+    if worst >= 80.0 && (app.frame_count / 3) % 2 == 0 {
+        let alert = Paragraph::new(Span::styled(
+            "● ALERT ",
+            Style::default().fg(theme::ALERT).add_modifier(Modifier::BOLD),
+        ))
+        .alignment(Alignment::Right);
+        frame.render_widget(alert, header_chunks[2]);
+    }
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(outer[0]);
+        .split(outer[1]);
 
     let chunks_data = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-        ])
+        .constraints([Constraint::Ratio(1, 6); 6])
         .split(chunks[1]);
 
     let cpu_chunks = Layout::default()
@@ -155,178 +372,107 @@ fn ui_main(frame: &mut Frame, app: &App) {
         .constraints(row_constraints)
         .split(chunks_data[4]);
 
-    let null = Block::default()
-        .borders(Borders::BOTTOM)
-        .title("")
-        .style(Style::default());
+    // ===== Гейджи систем =====
+    frame.render_widget(system_gauge(" REACTOR ◊ CORE LOAD ", cpu_inf), cpu_chunks[0]);
+    frame.render_widget(system_gauge(" CORE MEMORY ", memory_inf), memory_chunks[0]);
+    frame.render_widget(system_gauge(" DATA VAULTS ", used_disk), disk_chunks[0]);
+    match gpu_pct {
+        Some(p) => frame.render_widget(system_gauge(" SENSOR ARRAY ", p), gpu_chunks[0]),
+        None => {
+            let offline = Gauge::default()
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Double)
+                        .title(" SENSOR ARRAY ")
+                        .style(Style::default().fg(theme::AMBER_DIM)),
+                )
+                .gauge_style(Style::default().fg(theme::AMBER_DIM).bg(theme::VOID))
+                .ratio(0.0)
+                .label("OFFLINE");
+            frame.render_widget(offline, gpu_chunks[0]);
+        }
+    }
 
-    // MEMORY
-    let memory_inf = app.ram_history.back().copied().unwrap_or(0.0);
-    let memory = Paragraph::new(Text::styled(
-        format!("{}\n{:.1}%", "▄▄▄▄▄", memory_inf),
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-    ))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("MEMORY")
-            .style(Style::default().red()),
-    )
-    .alignment(Alignment::Center)
-    .wrap(Wrap { trim: true });
-    frame.render_widget(memory, memory_chunks[0]);
-
-    // DISK
-    let used_disk = app.disk_history.back().copied().unwrap_or(0.0);
-    let disk = Paragraph::new(Text::styled(
-        format!("{}\n{:.1}%", "▄▄▄▄▄", used_disk),
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    ))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("DISK")
-            .style(Style::default().cyan()),
-    )
-    .alignment(Alignment::Center)
-    .wrap(Wrap { trim: true });
-    frame.render_widget(disk, disk_chunks[0]);
-
-    // CPU
-    let cpu_inf = app.cpu_history.back().copied().unwrap_or(0.0);
-    let cpu = Paragraph::new(Text::styled(
-        format!("{}\n{:.1}%", "▄▄▄▄▄", cpu_inf),
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    ))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("CPU")
-            .style(Style::default().green()),
-    )
-    .alignment(Alignment::Center)
-    .wrap(Wrap { trim: true });
-    frame.render_widget(cpu, cpu_chunks[0]);
-
-    // GPU
-    let gpu_text = match app.gpu_memory_history.back().copied() {
-        Some(p) => format!("{}\n{:.1}%", "▄▄▄▄▄", p),
-        None => format!("{}\nN/A", "▄▄▄▄▄"),
-    };
-    let gpu_paragraph = Paragraph::new(Text::styled(
-        gpu_text,
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    ))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("GPU")
-            .style(Style::default().yellow()),
-    )
-    .alignment(Alignment::Center)
-    .wrap(Wrap { trim: true });
-    frame.render_widget(gpu_paragraph, gpu_chunks[0]);
-
-    // NET
-    let rx_bps = app.net_download_history.back().copied().unwrap_or(0.0);
-    let tx_bps = app.net_upload_history.back().copied().unwrap_or(0.0);
-    let net_paragraph = Paragraph::new(Text::styled(
+    // ===== Подпространственная связь =====
+    let comms = Paragraph::new(Text::styled(
         format!(
-            "{}\n↓ {}\n↑ {}",
-            "▄▄▄▄▄",
+            "↓ {}\n↑ {}",
             format_bytes_per_sec(rx_bps),
             format_bytes_per_sec(tx_bps),
         ),
-        Style::default()
-            .fg(Color::Magenta)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
     ))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("NET")
-            .style(Style::default().magenta()),
+            .border_type(BorderType::Double)
+            .title(" SUBSPACE COMMS ")
+            .style(Style::default().fg(theme::AMBER)),
     )
     .alignment(Alignment::Center)
     .wrap(Wrap { trim: true });
-    frame.render_widget(net_paragraph, net_chunks[0]);
+    frame.render_widget(comms, net_chunks[0]);
 
-    // 3D MODEL VIEWPORT — rotating around X and Y axes, per-edge color
-    let angle_y = (app.frame_count as f64) * 0.04;
-    let angle_x = (app.frame_count as f64) * 0.018;
-    let projected: Vec<(f64, f64)> = app
-        .mesh
-        .vertices
-        .iter()
-        .map(|v| project(v.rotate_y(angle_y).rotate_x(angle_x), 4.0))
-        .collect();
-    let edges_ref = &app.mesh.edges;
-    let colors_ref = &app.mesh.edge_colors;
-    let projected_ref = &projected;
-    let canvas = Canvas::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("MODEL")
-                .style(Style::default().fg(Color::DarkGray)),
-        )
-        .marker(Marker::Braille)
-        .x_bounds([-1.7, 1.7])
-        .y_bounds([-1.7, 1.7])
-        .paint(move |ctx| {
-            for (i, (a, b)) in edges_ref.iter().enumerate() {
-                let (x1, y1) = projected_ref[*a];
-                let (x2, y2) = projected_ref[*b];
-                let (cr, cg, cb) = colors_ref
-                    .get(i)
-                    .copied()
-                    .unwrap_or((180, 220, 240));
-                ctx.draw(&Line {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    color: Color::Rgb(cr, cg, cb),
-                });
-            }
-        });
-    frame.render_widget(canvas, chunks[0]);
+    // ===== Голограмма корпуса (ASCII 3D) =====
+    let hull_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .title(" HULL SCHEMATIC ")
+        .style(Style::default().fg(theme::AMBER));
+    let hull_inner = hull_block.inner(chunks[0]);
+    frame.render_widget(hull_block, chunks[0]);
+    let hull = Paragraph::new(hull_ascii(app, hull_inner.width, hull_inner.height));
+    frame.render_widget(hull, hull_inner);
 
+    // ===== Спарклайны (на широком экране) =====
     if show_charts {
         let cpu_sparkline = Sparkline::default()
-            .block(Block::default().borders(Borders::ALL))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(theme::AMBER_DIM)),
+            )
             .data(to_sparkline_data(&app.cpu_history, 100.0))
             .max(10000)
-            .style(Style::default().fg(Color::Green));
+            .style(Style::default().fg(theme::severity_color(cpu_inf)));
         frame.render_widget(cpu_sparkline, cpu_chunks[1]);
 
         let gpu_sparkline = Sparkline::default()
-            .block(Block::default().borders(Borders::ALL))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(theme::AMBER_DIM)),
+            )
             .data(to_sparkline_data(&app.gpu_memory_history, 100.0))
             .max(10000)
-            .style(Style::default().fg(Color::Yellow));
+            .style(Style::default().fg(theme::severity_color(gpu_pct.unwrap_or(0.0))));
         frame.render_widget(gpu_sparkline, gpu_chunks[1]);
 
         let memory_sparkline = Sparkline::default()
-            .block(Block::default().borders(Borders::ALL))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(theme::AMBER_DIM)),
+            )
             .data(to_sparkline_data(&app.ram_history, 100.0))
             .max(10000)
-            .style(Style::default().fg(Color::Red));
+            .style(Style::default().fg(theme::severity_color(memory_inf)));
         frame.render_widget(memory_sparkline, memory_chunks[1]);
 
         let disk_sparkline = Sparkline::default()
-            .block(Block::default().borders(Borders::ALL))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(theme::AMBER_DIM)),
+            )
             .data(to_sparkline_data(&app.disk_history, 100.0))
             .max(10000)
-            .style(Style::default().fg(Color::Cyan));
+            .style(Style::default().fg(theme::severity_color(used_disk)));
         frame.render_widget(disk_sparkline, disk_chunks[1]);
 
+        // Два ОТДЕЛЬНЫХ блока: делим область сети пополам по вертикали,
+        // и каждый спарклайн получает собственную рамку с заголовком.
         let net_inner = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -344,27 +490,33 @@ fn ui_main(frame: &mut Frame, app: &App) {
             .fold(1.0_f64, f64::max);
 
         let dl_sparkline = Sparkline::default()
-            .block(Block::default().borders(Borders::BOTTOM).title("DL"))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Double)
+                    .title(" RX · Receive ")
+                    .style(Style::default().fg(theme::AMBER)),
+            )
             .data(to_sparkline_data(&app.net_download_history, 1.0))
             .max(net_dl_max as u64)
-            .style(Style::default().fg(Color::Magenta));
+            .style(Style::default().fg(theme::AMBER));
         frame.render_widget(dl_sparkline, net_inner[0]);
 
         let ul_sparkline = Sparkline::default()
-            .block(Block::default().title("UL"))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Double)
+                    .title(" TX · Transmit ")
+                    .style(Style::default().fg(theme::AMBER_BRIGHT)),
+            )
             .data(to_sparkline_data(&app.net_upload_history, 1.0))
             .max(net_ul_max as u64)
-            .style(Style::default().fg(Color::LightMagenta));
+            .style(Style::default().fg(theme::AMBER_BRIGHT));
         frame.render_widget(ul_sparkline, net_inner[1]);
-    } else {
-        frame.render_widget(null.clone(), cpu_chunks[1]);
-        frame.render_widget(null.clone(), gpu_chunks[1]);
-        frame.render_widget(null.clone(), memory_chunks[1]);
-        frame.render_widget(null.clone(), net_chunks[1]);
-        frame.render_widget(null.clone(), disk_chunks[1]);
     }
 
-    // TOP PROCESS
+    // ===== Доминирующая подсистема (топ-процесс) =====
     let top_proc = app.processes.processes().values().max_by(|a, b| {
         a.cpu_usage()
             .partial_cmp(&b.cpu_usage())
@@ -372,37 +524,50 @@ fn ui_main(frame: &mut Frame, app: &App) {
     });
     let process_text = match top_proc {
         Some(p) => format!(
-            "{}\n{}\nCPU {:.1}%   MEM {} MB",
-            "▄▄▄▄▄",
+            "{}\nCPU {:.1}%   MEM {} MB",
             p.name().to_string_lossy(),
             p.cpu_usage(),
             p.memory() / 1024 / 1024,
         ),
-        None => format!("{}\nN/A", "▄▄▄▄▄"),
+        None => "N/A".to_string(),
     };
     let process_paragraph = Paragraph::new(Text::styled(
         process_text,
-        Style::default()
-            .fg(Color::Blue)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
     ))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("PROCESS")
-            .style(Style::default().blue()),
+            .border_type(BorderType::Double)
+            .title(" ACTIVE SUBSYSTEMS · dominant ")
+            .style(Style::default().fg(theme::AMBER)),
     )
     .alignment(Alignment::Center)
     .wrap(Wrap { trim: true });
     frame.render_widget(process_paragraph, chunks_data[5]);
 
-    // Status bar
+    // ===== Голос корабельного ИИ =====
+    let (voice, msg) = theme::ai_voice(worst);
+    let ai = Paragraph::new(TextLine::from(vec![
+        Span::styled(
+            format!(" {voice}: "),
+            Style::default()
+                .fg(theme::severity_color(worst))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(msg, Style::default().fg(theme::AMBER)),
+    ]))
+    .style(Style::default().bg(theme::VOID))
+    .alignment(Alignment::Left);
+    frame.render_widget(ai, outer[2]);
+
+    // ===== Подсказки (рус.) =====
     let hint = Paragraph::new(
-        " [C] CPU  [M] Memory  [G] GPU  [N] Net  [D] Disk  [T] Tasks  [O] Model  [Q] Quit ",
+        " [C] Реактор  [M] Память  [G] Сенсоры  [N] Связь  [D] Хранилища  [T] Процессы  [O] Схема  [Q] Выход ",
     )
-    .style(Style::default().fg(Color::DarkGray))
+    .style(Style::default().fg(theme::AMBER_DIM))
     .alignment(Alignment::Center);
-    frame.render_widget(hint, outer[1]);
+    frame.render_widget(hint, outer[3]);
 }
 
 fn ui_cpu(frame: &mut Frame, app: &App) {
@@ -417,7 +582,7 @@ fn ui_cpu(frame: &mut Frame, app: &App) {
         ])
         .split(area);
 
-    frame.render_widget(detail_header("CPU details", Color::Green), chunks[0]);
+    frame.render_widget(detail_header("REACTOR ◊ CORE", theme::AMBER), chunks[0]);
 
     // Overall block: text + history sparkline
     let cpu_now = app.cpu_history.back().copied().unwrap_or(0.0);
@@ -441,7 +606,8 @@ fn ui_cpu(frame: &mut Frame, app: &App) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Overall CPU")
+            .border_type(BorderType::Double)
+            .title("Core Output")
             .style(Style::default().fg(cpu_color)),
     )
     .alignment(Alignment::Center)
@@ -452,6 +618,7 @@ fn ui_cpu(frame: &mut Frame, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(BorderType::Double)
                 .title("History")
                 .style(Style::default().fg(cpu_color)),
         )
@@ -494,7 +661,7 @@ fn ui_cpu(frame: &mut Frame, app: &App) {
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
-                            .title(format!(" Core {} · {:>5.1}% ", idx, current))
+                            .title(format!(" Node {} · {:>5.1}% ", idx, current))
                             .style(Style::default().fg(color)),
                     )
                     .data(to_sparkline_data(history, 100.0))
@@ -506,14 +673,14 @@ fn ui_cpu(frame: &mut Frame, app: &App) {
     }
 
     // Footer
-    let footer = Paragraph::new(format!(" {} cores detected ", core_count))
-        .style(Style::default().fg(Color::DarkGray))
+    let footer = Paragraph::new(format!(" Обнаружено вычислительных ядер: {} ", core_count))
+        .style(Style::default().fg(theme::AMBER_DIM))
         .alignment(Alignment::Center);
     frame.render_widget(footer, chunks[3]);
 }
 
 fn detail_header(title: &str, accent: Color) -> Paragraph<'_> {
-    Paragraph::new(format!(" {title} — [Esc] back   [Q] Quit "))
+    Paragraph::new(format!(" {title} — [Esc] назад   [Q] выход "))
         .style(
             Style::default()
                 .fg(Color::Black)
@@ -527,7 +694,7 @@ fn kv_line<'a>(label: &'a str, value: String, color: Color) -> TextLine<'a> {
     TextLine::from(vec![
         Span::styled(
             format!("{label:<14}"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme::AMBER_DIM),
         ),
         Span::styled(
             value,
@@ -547,7 +714,7 @@ fn ui_memory(frame: &mut Frame, app: &App) {
         ])
         .split(area);
 
-    frame.render_widget(detail_header("Memory details", Color::Red), chunks[0]);
+    frame.render_widget(detail_header("CORE MEMORY", theme::AMBER), chunks[0]);
 
     let total = app.system_memory.total_memory();
     let used = app.system_memory.used_memory();
@@ -580,25 +747,28 @@ fn ui_memory(frame: &mut Frame, app: &App) {
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         )),
         TextLine::from(""),
-        kv_line("Total", format_bytes(total), Color::White),
+        kv_line("Total", format_bytes(total), theme::AMBER_BRIGHT),
         kv_line("Used", format_bytes(used), color),
-        kv_line("Available", format_bytes(avail), Color::Green),
-        kv_line("Free", format_bytes(free), Color::Cyan),
+        kv_line("Available", format_bytes(avail), theme::AMBER),
+        kv_line("Free", format_bytes(free), theme::AMBER_BRIGHT),
         TextLine::from(""),
         TextLine::from(Span::styled(
             format!("Swap  {swap_percent:.1}%"),
-            Style::default().fg(load_color(swap_percent)).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(load_color(swap_percent))
+                .add_modifier(Modifier::BOLD),
         )),
-        kv_line("Swap total", format_bytes(swap_total), Color::White),
+        kv_line("Swap total", format_bytes(swap_total), theme::AMBER_BRIGHT),
         kv_line("Swap used", format_bytes(swap_used), load_color(swap_percent)),
-        kv_line("Swap free", format_bytes(swap_free), Color::Cyan),
+        kv_line("Swap free", format_bytes(swap_free), theme::AMBER_BRIGHT),
     ];
     let text_panel = Paragraph::new(lines)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("RAM")
-                .style(Style::default().fg(Color::Red)),
+                .border_type(BorderType::Double)
+                .title("Memory Banks")
+                .style(Style::default().fg(theme::AMBER)),
         )
         .alignment(Alignment::Left)
         .wrap(Wrap { trim: false });
@@ -608,7 +778,8 @@ fn ui_memory(frame: &mut Frame, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("RAM history")
+                .border_type(BorderType::Double)
+                .title("Memory Banks · history")
                 .style(Style::default().fg(color)),
         )
         .data(to_sparkline_data(&app.ram_history, 100.0))
@@ -640,14 +811,18 @@ fn ui_memory(frame: &mut Frame, app: &App) {
         ],
     )
     .header(
-        Row::new(vec!["PID", "Process", "Memory"])
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Row::new(vec!["PID", "Subsystem", "Memory"]).style(
+            Style::default()
+                .fg(theme::AMBER_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Top memory consumers")
-            .style(Style::default().fg(Color::Red)),
+            .border_type(BorderType::Double)
+            .title("Top Memory Subsystems")
+            .style(Style::default().fg(theme::AMBER)),
     );
     frame.render_widget(table, chunks[2]);
 }
@@ -659,7 +834,7 @@ fn ui_gpu(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Length(1), Constraint::Min(0)])
         .split(area);
 
-    frame.render_widget(detail_header("GPU details", Color::Yellow), chunks[0]);
+    frame.render_widget(detail_header("SENSOR ARRAY", theme::AMBER), chunks[0]);
 
     let body = Layout::default()
         .direction(Direction::Horizontal)
@@ -668,7 +843,7 @@ fn ui_gpu(frame: &mut Frame, app: &App) {
 
     let lines: Vec<TextLine> = match app.nvml.as_ref().and_then(|n| n.device_by_index(0).ok()) {
         Some(dev) => {
-            let name = dev.name().unwrap_or_else(|_| "Unknown GPU".to_string());
+            let name = dev.name().unwrap_or_else(|_| "Unknown sensor".to_string());
             let mem = dev.memory_info().ok();
             let util = dev.utilization_rates().ok();
             let temp = dev.temperature(TemperatureSensor::Gpu).ok();
@@ -679,7 +854,7 @@ fn ui_gpu(frame: &mut Frame, app: &App) {
                 TextLine::from(Span::styled(
                     name,
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme::AMBER_BRIGHT)
                         .add_modifier(Modifier::BOLD),
                 )),
                 TextLine::from(""),
@@ -688,16 +863,18 @@ fn ui_gpu(frame: &mut Frame, app: &App) {
                 let p = m.used as f64 / m.total as f64 * 100.0;
                 out.push(TextLine::from(Span::styled(
                     format!("Memory   {p:.1}%"),
-                    Style::default().fg(load_color(p)).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(load_color(p))
+                        .add_modifier(Modifier::BOLD),
                 )));
                 out.push(kv_line("Mem used", format_bytes(m.used), load_color(p)));
-                out.push(kv_line("Mem total", format_bytes(m.total), Color::White));
-                out.push(kv_line("Mem free", format_bytes(m.free), Color::Cyan));
+                out.push(kv_line("Mem total", format_bytes(m.total), theme::AMBER_BRIGHT));
+                out.push(kv_line("Mem free", format_bytes(m.free), theme::AMBER));
                 out.push(TextLine::from(""));
             }
             if let Some(u) = util {
                 out.push(kv_line(
-                    "GPU util",
+                    "Sensor util",
                     format!("{} %", u.gpu),
                     load_color(u.gpu as f64),
                 ));
@@ -709,25 +886,29 @@ fn ui_gpu(frame: &mut Frame, app: &App) {
             }
             if let Some(t) = temp {
                 let c = if t >= 80 {
-                    Color::Red
+                    theme::ALERT
                 } else if t >= 65 {
-                    Color::Yellow
+                    theme::CAUTION
                 } else {
-                    Color::Green
+                    theme::AMBER
                 };
                 out.push(kv_line("Temperature", format!("{t} °C"), c));
             }
             if let Some(mw) = power_mw {
-                out.push(kv_line("Power", format!("{:.1} W", mw as f64 / 1000.0), Color::Magenta));
+                out.push(kv_line(
+                    "Power",
+                    format!("{:.1} W", mw as f64 / 1000.0),
+                    theme::AMBER,
+                ));
             }
             if let Some(f) = fan {
-                out.push(kv_line("Fan", format!("{f} %"), Color::Cyan));
+                out.push(kv_line("Fan", format!("{f} %"), theme::AMBER_BRIGHT));
             }
             out
         }
         None => vec![TextLine::from(Span::styled(
-            "NVIDIA GPU not detected (NVML unavailable).",
-            Style::default().fg(Color::DarkGray),
+            "Sensor array offline (NVML unavailable).",
+            Style::default().fg(theme::AMBER_DIM),
         ))],
     };
 
@@ -735,8 +916,9 @@ fn ui_gpu(frame: &mut Frame, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("GPU info")
-                .style(Style::default().fg(Color::Yellow)),
+                .border_type(BorderType::Double)
+                .title("Sensor Array")
+                .style(Style::default().fg(theme::AMBER)),
         )
         .alignment(Alignment::Left)
         .wrap(Wrap { trim: false });
@@ -748,7 +930,8 @@ fn ui_gpu(frame: &mut Frame, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("GPU memory history")
+                .border_type(BorderType::Double)
+                .title("Sensor Array · history")
                 .style(Style::default().fg(color)),
         )
         .data(to_sparkline_data(&app.gpu_memory_history, 100.0))
@@ -768,7 +951,7 @@ fn ui_network(frame: &mut Frame, app: &App) {
         ])
         .split(area);
 
-    frame.render_widget(detail_header("Network details", Color::Magenta), chunks[0]);
+    frame.render_widget(detail_header("SUBSPACE COMMS", theme::AMBER), chunks[0]);
 
     let dl = app.net_download_history.back().copied().unwrap_or(0.0);
     let ul = app.net_upload_history.back().copied().unwrap_or(0.0);
@@ -783,23 +966,25 @@ fn ui_network(frame: &mut Frame, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" ↓ Download · {} ", format_bytes_per_sec(dl)))
-                .style(Style::default().fg(Color::Magenta)),
+                .border_type(BorderType::Double)
+                .title(format!(" ↓ Receive · {} ", format_bytes_per_sec(dl)))
+                .style(Style::default().fg(theme::AMBER)),
         )
         .data(to_sparkline_data(&app.net_download_history, 1.0))
         .max(dl_max as u64)
-        .style(Style::default().fg(Color::Magenta));
+        .style(Style::default().fg(theme::AMBER));
     frame.render_widget(dl_panel, top[0]);
     let ul_panel = Sparkline::default()
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" ↑ Upload · {} ", format_bytes_per_sec(ul)))
-                .style(Style::default().fg(Color::LightMagenta)),
+                .border_type(BorderType::Double)
+                .title(format!(" ↑ Transmit · {} ", format_bytes_per_sec(ul)))
+                .style(Style::default().fg(theme::AMBER_BRIGHT)),
         )
         .data(to_sparkline_data(&app.net_upload_history, 1.0))
         .max(ul_max as u64)
-        .style(Style::default().fg(Color::LightMagenta));
+        .style(Style::default().fg(theme::AMBER_BRIGHT));
     frame.render_widget(ul_panel, top[1]);
 
     let tick_secs = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.as_secs_f64();
@@ -812,8 +997,9 @@ fn ui_network(frame: &mut Frame, app: &App) {
             let tx_sec = data.transmitted() as f64 / tick_secs;
             Row::new(vec![
                 Cell::from(name.to_string()),
-                Cell::from(format_bytes_per_sec(rx_sec)).style(Style::default().fg(Color::Magenta)),
-                Cell::from(format_bytes_per_sec(tx_sec)).style(Style::default().fg(Color::LightMagenta)),
+                Cell::from(format_bytes_per_sec(rx_sec)).style(Style::default().fg(theme::AMBER)),
+                Cell::from(format_bytes_per_sec(tx_sec))
+                    .style(Style::default().fg(theme::AMBER_BRIGHT)),
                 Cell::from(format_bytes(data.total_received())),
                 Cell::from(format_bytes(data.total_transmitted())),
                 Cell::from(data.mac_address().to_string()),
@@ -832,14 +1018,18 @@ fn ui_network(frame: &mut Frame, app: &App) {
         ],
     )
     .header(
-        Row::new(vec!["Interface", "↓ /s", "↑ /s", "Total ↓", "Total ↑", "MAC"])
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Row::new(vec!["Channel", "↓ /s", "↑ /s", "Total ↓", "Total ↑", "MAC"]).style(
+            Style::default()
+                .fg(theme::AMBER_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Interfaces")
-            .style(Style::default().fg(Color::Magenta)),
+            .border_type(BorderType::Double)
+            .title("Comms Channels")
+            .style(Style::default().fg(theme::AMBER)),
     );
     frame.render_widget(table, chunks[2]);
 }
@@ -855,7 +1045,7 @@ fn ui_disk(frame: &mut Frame, app: &App) {
         ])
         .split(area);
 
-    frame.render_widget(detail_header("Disk details", Color::Cyan), chunks[0]);
+    frame.render_widget(detail_header("DATA VAULTS", theme::AMBER), chunks[0]);
 
     let avg = app.disk_history.back().copied().unwrap_or(0.0);
     let color = load_color(avg);
@@ -864,13 +1054,14 @@ fn ui_disk(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(chunks[1]);
     let summary = Paragraph::new(Text::styled(
-        format!("Avg {avg:.1}%\n{} disks", app.disks.list().len()),
+        format!("Avg {avg:.1}%\n{} vaults", app.disks.list().len()),
         Style::default().fg(color).add_modifier(Modifier::BOLD),
     ))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Overall")
+            .border_type(BorderType::Double)
+            .title("Vault Capacity")
             .style(Style::default().fg(color)),
     )
     .alignment(Alignment::Center);
@@ -879,7 +1070,8 @@ fn ui_disk(frame: &mut Frame, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Avg history")
+                .border_type(BorderType::Double)
+                .title("Capacity · history")
                 .style(Style::default().fg(color)),
         )
         .data(to_sparkline_data(&app.disk_history, 100.0))
@@ -908,7 +1100,7 @@ fn ui_disk(frame: &mut Frame, app: &App) {
                 Cell::from(format!("{:?}", d.kind())),
                 Cell::from(format_bytes(total)),
                 Cell::from(format_bytes(used)).style(Style::default().fg(pc)),
-                Cell::from(format_bytes(avail)).style(Style::default().fg(Color::Green)),
+                Cell::from(format_bytes(avail)).style(Style::default().fg(theme::AMBER)),
                 Cell::from(format!("{p:.1} %")).style(Style::default().fg(pc)),
             ])
         })
@@ -930,13 +1122,18 @@ fn ui_disk(frame: &mut Frame, app: &App) {
         Row::new(vec![
             "Name", "Mount", "FS", "Kind", "Total", "Used", "Avail", "Use",
         ])
-        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        .style(
+            Style::default()
+                .fg(theme::AMBER_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Disks")
-            .style(Style::default().fg(Color::Cyan)),
+            .border_type(BorderType::Double)
+            .title("Data Vaults")
+            .style(Style::default().fg(theme::AMBER)),
     );
     frame.render_widget(table, chunks[2]);
 }
@@ -952,7 +1149,7 @@ fn ui_process(frame: &mut Frame, app: &App) {
         ])
         .split(area);
 
-    frame.render_widget(detail_header("Processes", Color::Blue), chunks[0]);
+    frame.render_widget(detail_header("ACTIVE SUBSYSTEMS", theme::AMBER), chunks[0]);
 
     let core_count = app.system_cpu.cpus().len().max(1) as f32;
     let visible = (chunks[1].height.saturating_sub(2)) as usize;
@@ -990,23 +1187,27 @@ fn ui_process(frame: &mut Frame, app: &App) {
         ],
     )
     .header(
-        Row::new(vec!["PID", "Process", "CPU", "Memory", "Run time"])
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Row::new(vec!["PID", "Subsystem", "Load", "Memory", "Uptime"]).style(
+            Style::default()
+                .fg(theme::AMBER_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title(format!(" Top {} processes by CPU ", visible))
-            .style(Style::default().fg(Color::Blue)),
+            .border_type(BorderType::Double)
+            .title(format!(" Active subsystems · top {} by load ", visible))
+            .style(Style::default().fg(theme::AMBER)),
     );
     frame.render_widget(table, chunks[1]);
 
     let footer = Paragraph::new(format!(
-        " {} processes total · CPU normalized to {} cores ",
+        " Всего подсистем: {} · нагрузка нормирована на {} ядер ",
         app.processes.processes().len(),
         core_count as u32
     ))
-    .style(Style::default().fg(Color::DarkGray))
+    .style(Style::default().fg(theme::AMBER_DIM))
     .alignment(Alignment::Center);
     frame.render_widget(footer, chunks[2]);
 }
@@ -1038,20 +1239,21 @@ fn ui_picker(frame: &mut Frame, app: &mut App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Select model ")
-                .style(Style::default().fg(Color::LightCyan)),
+                .border_type(BorderType::Double)
+                .title(" Select schematic ")
+                .style(Style::default().fg(theme::AMBER)),
         )
         .highlight_style(
             Style::default()
-                .bg(Color::LightCyan)
+                .bg(theme::AMBER)
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");
     frame.render_stateful_widget(list, layout[0], &mut app.picker_state);
 
-    let footer = Paragraph::new(" ↑/↓ navigate · Enter load · Esc cancel ")
-        .style(Style::default().fg(Color::DarkGray))
+    let footer = Paragraph::new(" ↑/↓ выбор · Enter загрузить · Esc отмена ")
+        .style(Style::default().fg(theme::AMBER_DIM))
         .alignment(Alignment::Center);
     frame.render_widget(footer, layout[1]);
 }

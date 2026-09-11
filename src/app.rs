@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::Instant;
 use nvml_wrapper::Nvml;
 use ratatui::widgets::ListState;
 use sysinfo::{
@@ -9,6 +10,7 @@ use sysinfo::{
 use crate::render3d::Mesh;
 
 pub enum ModelEntry {
+    Ship,
     Plushie,
     File(PathBuf),
 }
@@ -16,6 +18,7 @@ pub enum ModelEntry {
 impl ModelEntry {
     pub fn display_name(&self) -> String {
         match self {
+            ModelEntry::Ship => "UESC Marathon (procedural)".to_string(),
             ModelEntry::Plushie => "(procedural) Plushie".to_string(),
             ModelEntry::File(p) => p
                 .file_name()
@@ -41,6 +44,8 @@ pub enum CurrentScreen {
 #[allow(dead_code)]
 pub struct App {
     pub exit: bool,
+    pub booting: bool,
+    pub boot_start: Instant,
     pub current_screen: CurrentScreen,
     pub cpu_history: VecDeque<f64>,
     pub ram_history: VecDeque<f64>,
@@ -71,6 +76,8 @@ impl App {
         App {
             current_screen: CurrentScreen::Main,
             exit: false,
+            booting: true,
+            boot_start: Instant::now(),
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             ram_history: VecDeque::with_capacity(HISTORY_LEN),
             gpu_memory_history: VecDeque::with_capacity(HISTORY_LEN),

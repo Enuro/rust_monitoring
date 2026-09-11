@@ -128,6 +128,61 @@ pub fn plushie() -> Mesh {
     m
 }
 
+/// Открытый цилиндр (труба) вдоль оси X — основа корпуса корабля.
+pub fn cylinder(
+    center: Vec3,
+    radius: f64,
+    half_len: f64,
+    axis_segs: usize,
+    ring_segs: usize,
+    color: Rgb,
+) -> Mesh {
+    let mut mesh = Mesh::new();
+    for a in 0..=axis_segs {
+        let x = center.x - half_len + 2.0 * half_len * (a as f64 / axis_segs as f64);
+        for r in 0..ring_segs {
+            let phi = 2.0 * PI * (r as f64 / ring_segs as f64);
+            mesh.vertices.push(Vec3::new(
+                x,
+                center.y + radius * phi.cos(),
+                center.z + radius * phi.sin(),
+            ));
+        }
+    }
+    for a in 0..=axis_segs {
+        for r in 0..ring_segs {
+            let idx = a * ring_segs + r;
+            let next_r = a * ring_segs + (r + 1) % ring_segs;
+            mesh.edges.push((idx, next_r));
+            mesh.edge_colors.push(color);
+            if a < axis_segs {
+                let next_a = (a + 1) * ring_segs + r;
+                mesh.edges.push((idx, next_a));
+                mesh.edge_colors.push(color);
+            }
+        }
+    }
+    mesh
+}
+
+/// Процедурная схема корабля UESC Marathon: длинный корпус + лунный Деймос на корме.
+pub fn marathon_ship() -> Mesh {
+    let mut m = Mesh::new();
+    let hull: Rgb = (255, 196, 64);
+    let deimos: Rgb = (200, 150, 60);
+    let fin: Rgb = (255, 220, 120);
+
+    // Корпус — длинная труба вдоль X.
+    m.append(cylinder(Vec3::new(0.1, 0.0, 0.0), 0.28, 0.95, 9, 12, hull));
+    // Деймос — неровный астероид-основа на корме.
+    m.append(ellipsoid(Vec3::new(-0.95, 0.0, 0.0), 0.5, 0.46, 0.48, 7, 12, deimos));
+    // Крестовые стабилизаторы у носа.
+    m.append(ellipsoid(Vec3::new(0.55, 0.0, 0.0), 0.04, 0.5, 0.04, 4, 6, fin));
+    m.append(ellipsoid(Vec3::new(0.55, 0.0, 0.0), 0.04, 0.04, 0.5, 4, 6, fin));
+
+    m
+}
+
 pub fn load_obj(path: &str) -> Result<Mesh, String> {
     let (models, _) = tobj::load_obj(
         path,
